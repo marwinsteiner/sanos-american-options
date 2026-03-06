@@ -335,6 +335,60 @@ def bs02_price(S, K, T, r, q, sigma, is_call=True):
 
 
 # ---------------------------------------------------------------------------
+# Cox-Ross-Rubinstein binomial tree (for simulation ground truth)
+# ---------------------------------------------------------------------------
+
+def crr_tree_price(S, K, T, r, q, sigma, N_steps, is_call=True):
+    """
+    American option price via Cox-Ross-Rubinstein binomial tree.
+
+    Parameters
+    ----------
+    S : spot price
+    K : strike
+    T : time to expiry
+    r : risk-free rate (continuous)
+    q : dividend yield (continuous)
+    sigma : volatility
+    N_steps : number of time steps
+    is_call : True for call, False for put
+
+    Returns
+    -------
+    American option price (float)
+    """
+    if T < 1e-10:
+        return max(S - K, 0.0) if is_call else max(K - S, 0.0)
+
+    dt = T / N_steps
+    u = np.exp(sigma * np.sqrt(dt))
+    d = 1.0 / u
+    p = (np.exp((r - q) * dt) - d) / (u - d)
+    disc = np.exp(-r * dt)
+
+    # Terminal payoffs
+    j = np.arange(N_steps + 1)
+    S_T = S * u ** (N_steps - j) * d ** j
+
+    if is_call:
+        V = np.maximum(S_T - K, 0.0)
+    else:
+        V = np.maximum(K - S_T, 0.0)
+
+    # Backward induction with early exercise
+    for i in range(N_steps - 1, -1, -1):
+        S_i = S * u ** (i - np.arange(i + 1)) * d ** np.arange(i + 1)
+        V = disc * (p * V[:i+1] + (1 - p) * V[1:i+2])
+        if is_call:
+            exercise = np.maximum(S_i - K, 0.0)
+        else:
+            exercise = np.maximum(K - S_i, 0.0)
+        V = np.maximum(V, exercise)
+
+    return float(V[0])
+
+
+# ---------------------------------------------------------------------------
 # EEP computation and European-equivalent conversion
 # ---------------------------------------------------------------------------
 

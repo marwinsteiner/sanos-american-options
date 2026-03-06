@@ -207,18 +207,23 @@ class ExpiryData(PrettyObject):
                         sqrtT    : float,*,
                         iv_bids  : np.ndarray|None = None,
                         iv_asks  : np.ndarray|None = None,
+                        option_type : str = "call",
                         dtype    : type = np.float32,
                         eps      : float = 1E-8
                 ):
         self.label    = str(label)
         self.dtype    = dtype
+        self.option_type = option_type
         self.strikes  = np.asarray( strikes, dtype=dtype )
         self.bids     = np.asarray( bids, dtype=dtype )
         self.asks     = np.asarray( asks, dtype=dtype )
         self.sqrtT    = np.asarray( sqrtT, dtype=dtype )
         self.iv_bids  = np.asarray( iv_bids, dtype=dtype ) if not iv_bids is None else None
         self.iv_asks  = np.asarray( iv_asks, dtype=dtype ) if not iv_asks is None else None
-        self.intr     = np.maximum( dtype(1.) - self.strikes, dtype(0.) )
+        if option_type == "put":
+            self.intr = np.maximum( self.strikes - dtype(1.), dtype(0.) )
+        else:
+            self.intr = np.maximum( dtype(1.) - self.strikes, dtype(0.) )
         self.spreads  = self.asks - self.bids
         self.mids     = 0.5 * ( self.asks + self.bids )
 
@@ -232,25 +237,36 @@ class ExpiryData(PrettyObject):
         verify_inp( self.strikes.shape == self.bids.shape, lambda : f"Expiry {self.label}: 'strikes' and 'bids' must have the same shape; found {self.strikes.shape} and {self.bids.shape}")
         verify_inp( self.strikes.shape == self.asks.shape, lambda : f"Expiry {self.label}: 'strikes' and 'asks' must have the same shape; found {self.strikes.shape} and {self.asks.shape}")
         verify_inp( np.min( self.spreads ) > 0., lambda : f"Expiry {self.label}: 'bids' must be strictly below 'asks'; found minimum spread of {np.min( self.spread ):.4g}")
-        verify_inp( np.max( self.asks-1. ) < eps, lambda : f"Expiry {self.label}: 'asks' must not exceed 1. Found {np.max( self.asks ):.4g}")
+        if option_type == "put":
+            verify_inp( np.max( self.asks ) < np.max( self.strikes ) + eps, lambda : f"Expiry {self.label}: put 'asks' must not exceed max strike. Found {np.max( self.asks ):.4g}")
+        else:
+            verify_inp( np.max( self.asks-1. ) < eps, lambda : f"Expiry {self.label}: 'asks' must not exceed 1. Found {np.max( self.asks ):.4g}")
         verify_inp( np.min( self.bids - self.intr ) >= -eps, lambda : f"Expiry {self.label}: 'bids' must exceed instrinsic; found error {np.min( self.bids - self.intr ):.4g}")
 
         # floor bids and asks
-        self.asks = np.minimum( self.asks, dtype(1.) )
+        if option_type != "put":
+            self.asks = np.minimum( self.asks, dtype(1.) )
         self.bids = np.maximum( self.bids, self.intr )
         self.mids = np.maximum( self.mids, self.bids+self.spreads*0.1 )
         self.asks = np.maximum( self.asks, self.mids+self.spreads*0.1 )
 
         # implied vols
-        if self.iv_bids is None:
-            self.iv_bids = bs.implied( self.strikes, self.bids, sqrtT=self.sqrtT, ret_only_vols=True, on_exceed_bounds="quiet" ).astype(dtype,copy=False)
+        if option_type == "put":
+            # No implied vol for puts in cash domain
+            if self.iv_bids is None:
+                self.iv_bids = np.full_like(self.bids, np.nan)
+            if self.iv_asks is None:
+                self.iv_asks = np.full_like(self.asks, np.nan)
         else:
-            verify_inp( self.iv_bids.shape == self.bids.shape, lambda : f"Expiry {self.label}: 'iv_bids' and 'bids' must have the same shape; found {self.iv_bids.shape} and {self.bids.shape}")
+            if self.iv_bids is None:
+                self.iv_bids = bs.implied( self.strikes, self.bids, sqrtT=self.sqrtT, ret_only_vols=True, on_exceed_bounds="quiet" ).astype(dtype,copy=False)
+            else:
+                verify_inp( self.iv_bids.shape == self.bids.shape, lambda : f"Expiry {self.label}: 'iv_bids' and 'bids' must have the same shape; found {self.iv_bids.shape} and {self.bids.shape}")
 
-        if self.iv_asks is None:
-            self.iv_asks = bs.implied( self.strikes, self.asks, sqrtT=self.sqrtT, ret_only_vols=True, on_exceed_bounds="quiet"  ).astype(dtype,copy=False)
-        else:
-            verify_inp( self.iv_asks.shape == self.asks.shape, lambda : f"Expiry {self.label}: 'iv_asks' and 'asks' must have the same shape; found {self.iv_asks.shape} and {self.asks.shape}")
+            if self.iv_asks is None:
+                self.iv_asks = bs.implied( self.strikes, self.asks, sqrtT=self.sqrtT, ret_only_vols=True, on_exceed_bounds="quiet"  ).astype(dtype,copy=False)
+            else:
+                verify_inp( self.iv_asks.shape == self.asks.shape, lambda : f"Expiry {self.label}: 'iv_asks' and 'asks' must have the same shape; found {self.iv_asks.shape} and {self.asks.shape}")
 
     @property
     def T(self) -> float:
@@ -348,7 +364,10 @@ class ExpiryFit( ExpiryData ):
         self.atm_call,\
         self.atm_vol  = self( 1., and_vols = True )
         assert isinstance(self.atm_call, (np.number, float)), ("???", self.atm_call)
-        self.atm_var  = (self.atm_vol*self.sqrtT)**2
+        if np.isnan(self.atm_vol):
+            self.atm_var = 0.
+        else:
+            self.atm_var  = (self.atm_vol*self.sqrtT)**2
 
     def __call__( self, strikes : np.ndarray|float, *, and_vols : bool = False ) -> np.ndarray|float|tuple[np.ndarray,np.ndarray]|tuple[float,float]:
         """
@@ -381,12 +400,20 @@ class ExpiryFit( ExpiryData ):
 
         strikes = np.asarray( strikes, dtype=self.dtype )
         assert len(strikes.shape) == 1, ("Strikes must be a vector", strikes.shape)
-        calls = ( bs.price( strikes[:,None] / self.xstrikes[None,:], self.sqrtT*self.xvols[None,:] ) * self.xstrikes[None,:] ) @ self.xdensity
+        if self.option_type == "put" and np.all(self.xvols == 0.):
+            calls = np.maximum( strikes[:,None] - self.xstrikes[None,:], 0. ) @ self.xdensity
+        elif np.all(self.xvols == 0.):
+            calls = np.maximum( self.xstrikes[None,:] - strikes[:,None], 0. ) @ self.xdensity
+        else:
+            calls = ( bs.price( strikes[:,None] / self.xstrikes[None,:], self.sqrtT*self.xvols[None,:] ) * self.xstrikes[None,:] ) @ self.xdensity
         assert calls.shape == strikes.shape
         if not and_vols:
             return calls
 
-        vols = bs.implied( k=strikes, prices=calls, sqrtT=self.sqrtT, on_exceed_bounds="quiet", ret_only_vols=True ).astype(self.dtype,copy=False)
+        if self.option_type == "put":
+            vols = np.full_like(calls, np.nan)
+        else:
+            vols = bs.implied( k=strikes, prices=calls, sqrtT=self.sqrtT, on_exceed_bounds="quiet", ret_only_vols=True ).astype(self.dtype,copy=False)
         return calls, vols
 
     def _priceT( self, strikes : np.ndarray|float, *, sqrtT : float|None = None ) -> np.ndarray|float|tuple[np.ndarray,np.ndarray]|tuple[float,float]:
@@ -400,7 +427,12 @@ class ExpiryFit( ExpiryData ):
 
         sqrtT   = sqrtT if not sqrtT is None else self.sqrtT
         strikes = np.asarray( strikes, dtype=self.dtype )
-        calls = ( bs.price( strikes[:,None] / self.xstrikes[None,:], self.sqrtT*self.xvols[None,:] ) * self.xstrikes[None,:] ) @ self.xdensity
+        if self.option_type == "put" and np.all(self.xvols == 0.):
+            calls = np.maximum( strikes[:,None] - self.xstrikes[None,:], 0. ) @ self.xdensity
+        elif np.all(self.xvols == 0.):
+            calls = np.maximum( self.xstrikes[None,:] - strikes[:,None], 0. ) @ self.xdensity
+        else:
+            calls = ( bs.price( strikes[:,None] / self.xstrikes[None,:], self.sqrtT*self.xvols[None,:] ) * self.xstrikes[None,:] ) @ self.xdensity
         assert calls.shape == strikes.shape
         return calls
 
@@ -415,7 +447,10 @@ class ExpiryFit( ExpiryData ):
         calls              = np.interp( strikes, xmstrikes, xmcalls ).astype(self.dtype)
         if not and_vols:
             return calls
-        vols = bs.implied( k=strikes, prices=calls, sqrtT=self.sqrtT, on_exceed_bounds="quiet", ret_only_vols=True ).astype(self.dtype,copy=False)
+        if self.option_type == "put":
+            vols = np.full_like(calls, np.nan)
+        else:
+            vols = bs.implied( k=strikes, prices=calls, sqrtT=self.sqrtT, on_exceed_bounds="quiet", ret_only_vols=True ).astype(self.dtype,copy=False)
         return calls, vols
 
     def xm_strikes_calls(self):
@@ -428,8 +463,12 @@ class ExpiryFit( ExpiryData ):
         xmcalls       = np.zeros((self.strikes.shape[0]+2,), dtype=self.dtype)
         xmstrikes[1:-1] = self.strikes
         xmcalls[1:-1] = self.mids
-        xmcalls[0]    = 1.-self.xstrikes[0]
-        xmcalls[-1]   = 0.
+        if self.option_type == "put":
+            xmcalls[0]    = 0.
+            xmcalls[-1]   = self.xstrikes[-1] - 1.
+        else:
+            xmcalls[0]    = 1.-self.xstrikes[0]
+            xmcalls[-1]   = 0.
         xmstrikes[0]  = self.xstrikes[0]
         xmstrikes[-1] = self.xstrikes[-1]
         return xmstrikes, xmcalls
@@ -444,10 +483,14 @@ class ExpiryFit( ExpiryData ):
         * ``iv_bid_ask_err``: implied vol excess outside bid.ask, per strike
         """
         bid_ask_err     = np.maximum( self.fits - self.asks, 0. ) + np.maximum( self.bids - self.fits, 0. )
+        if self.option_type == "put" or self.iv_fits is None or np.all(np.isnan(self.iv_fits)):
+            iv_err = np.zeros_like(bid_ask_err)
+        else:
+            iv_err = np.maximum( self.iv_fits - self.iv_asks, 0. ) + np.maximum( self.iv_bids - self.iv_fits, 0. )
         return FitStats(
             bid_ask_err     = bid_ask_err,
             bid_ask_rel_err = bid_ask_err / self.spreads,
-            iv_bid_ask_err  = np.maximum( self.iv_fits - self.iv_asks, 0. ) + np.maximum( self.iv_bids - self.iv_fits, 0. )
+            iv_bid_ask_err  = iv_err
             )
 
 class FitStats(PrettyObject):
@@ -583,6 +626,10 @@ class SmoothCallSurface( object ):
             verify_inp( len(config.model_strikes.shape) == 1 and len(config.model_strikes) >= 3, "'model_strikes' must be a vector with at least 3 entries")
             verify_inp( config.model_strikes[0] > 0. and config.model_strikes[0] < 1. and config.model_strikes[-1] > 1. and np.min( config.model_strikes[1:] - config.model_strikes[:-1] )>0., "'model_strikes' must be a positive increasing vector, which surrounds 1")
 
+        # Detect option type from first market entry
+        option_type = getattr(market[0], 'option_type', 'call')
+        is_put      = option_type == "put"
+
         # Prep
         atm_vars = np.zeros( (M,), dtype=dtype )
         min_k    = dtype(1.)
@@ -590,10 +637,13 @@ class SmoothCallSurface( object ):
         atm_k    = np.ones((1,),dtype=dtype )
         for j in range(M):
             jdata       = market[j]
-            atm_vars[j] = jdata.interpolate( atm_k, "bid_var")
+            if not is_put:
+                atm_vars[j] = float(jdata.interpolate( atm_k, "bid_var")[0])
+            else:
+                atm_vars[j] = 0.  # no vol for puts
             min_k       = min( min_k, jdata.strikes[0] )
             max_k       = max( max_k, jdata.strikes[-1] )
-            if j>0:
+            if j>0 and not is_put:
                 if atm_vars[j] <= atm_vars[j-1]:
                     err = f"Linearly interpolated ATM bid variance is not increasing from expiry {market[j-1].label} {atm_vars[j-1]:.4g} to {jdata.label} {atm_vars[j]:.4g}"
                     if raise_on_error:
@@ -629,7 +679,7 @@ class SmoothCallSurface( object ):
             jxN               = len(jr.xstrikes)
             jr.xvols          = np.empty( (jxN,), dtype=jdata.dtype )
 
-            if config.is_linear:
+            if config.is_linear or is_put:
                 jr.xvols[:]    = 0.
             elif config.vol_mode == "atm":
                 jr.xvols[:]    = config.vol_fac * np.sqrt( atm_vars[j] ) / jdata.sqrtT
@@ -662,9 +712,12 @@ class SmoothCallSurface( object ):
                            ]
 
             def jkernel( strikes ):
-                return ( bs.price( strikes[:,None] / jr.xstrikes[None,:], jr.sqrtT*jr.xvols[None,:] ) *  jr.xstrikes[None,:] ) \
-                       if not config.is_linear else\
-                       np.maximum( jr.xstrikes[None,:] - strikes[:,None], 0. )
+                if not config.is_linear:
+                    return ( bs.price( strikes[:,None] / jr.xstrikes[None,:], jr.sqrtT*jr.xvols[None,:] ) *  jr.xstrikes[None,:] )
+                elif is_put:
+                    return np.maximum( strikes[:,None] - jr.xstrikes[None,:], 0. )
+                else:
+                    return np.maximum( jr.xstrikes[None,:] - strikes[:,None], 0. )
 
 
             jxC          = jkernel( jr.xstrikes ) @ jxq
@@ -673,9 +726,13 @@ class SmoothCallSurface( object ):
 
             # no arbitrage
             if j==0 or config.method == "individual":
-                jr.xfloor     = bs.price( jr.xstrikes, jr.sqrtT*config.floor_vol ) if not config.is_linear else np.maximum( 1. - jr.xstrikes, 0. )
+                if not config.is_linear:
+                    jr.xfloor = bs.price( jr.xstrikes, jr.sqrtT*config.floor_vol )
+                elif is_put:
+                    jr.xfloor = np.maximum( jr.xstrikes - 1., 0. )
+                else:
+                    jr.xfloor = np.maximum( 1. - jr.xstrikes, 0. )
                 jconstraints += [ jxC >= jr.xfloor ]
-                jconstraints  += [ jxC >= jr.xfloor ]
 
             elif config.method == "iterative":
                 assert not jr_m1 is None, "jr_m1"
@@ -688,9 +745,12 @@ class SmoothCallSurface( object ):
             else:
                 verify_inp( config.method == "global", lambda : f"'method' must be 'global', 'iterative', or 'individual', not '{config.method}']")
                 jxq_m1        = jqs[j-1]
-                jxC_m1        = ( bs.price( jr.xstrikes[:,None] / jr_m1.xstrikes[None,:], jr_m1.sqrtT*jr_m1.xvols[None,:] ) *  jr_m1.xstrikes[None,:] ) @ jxq_m1 \
-                                if not config.is_linear and not config.mart_theo else\
-                                np.maximum( jr_m1.xstrikes[None,:] - jr.xstrikes[:,None], 0. ) @ jxq_m1
+                if not config.is_linear and not config.mart_theo:
+                    jxC_m1 = ( bs.price( jr.xstrikes[:,None] / jr_m1.xstrikes[None,:], jr_m1.sqrtT*jr_m1.xvols[None,:] ) *  jr_m1.xstrikes[None,:] ) @ jxq_m1
+                elif is_put:
+                    jxC_m1 = np.maximum( jr.xstrikes[:,None] - jr_m1.xstrikes[None,:], 0. ) @ jxq_m1
+                else:
+                    jxC_m1 = np.maximum( jr_m1.xstrikes[None,:] - jr.xstrikes[:,None], 0. ) @ jxq_m1
 
                 jr.xfloor     = None
                 jconstraints  += [ jxC >= jxC_m1 ]
@@ -705,6 +765,9 @@ class SmoothCallSurface( object ):
                 elif not config.is_linear:
                     floor         = bs.price( jr.strikes, jr.sqrtT*config.floor_vol )
                     floor_msg     = f"the 'floor_vol' of {config.floor_vol:.4g}"
+                elif is_put:
+                    floor         = np.maximum( jr.strikes - 1., 0. )
+                    floor_msg     = "put intrinsic value"
                 else:
                     floor         = np.maximum( 1. - jr.strikes, 0. )
                     floor_msg     = "intrinsic value"
