@@ -281,27 +281,63 @@ def _compare_simulation_results(sim_data, am_call_result, am_put_result, S0):
 # ---------------------------------------------------------------------------
 
 def _get_arctic_connection():
-    """Lazy ArcticDB connection."""
+    """Lazy ArcticDB connection. Tries common project locations."""
     import arcticdb as adb
-    SVI_PROJECT_DIR = r"C:\Users\marwi\PycharmProjects\mean-reversion-strategy\mini_experiments\svi_calibration"
+    import pathlib
+    candidates = [
+        pathlib.Path(r"D:\PycharmProjects\mean-reversion-strategy\mini_experiments\svi_calibration"),
+        pathlib.Path(r"C:\Users\marwi\PycharmProjects\mean-reversion-strategy\mini_experiments\svi_calibration"),
+    ]
+    env_override = os.environ.get("SVI_PROJECT_DIR")
+    if env_override:
+        candidates.insert(0, pathlib.Path(env_override))
+
+    for p in candidates:
+        if (p / ".arcticdb").exists():
+            SVI_PROJECT_DIR = str(p)
+            break
+    else:
+        SVI_PROJECT_DIR = str(candidates[0])  # fallback
+
     _MAP_SIZE = os.environ.get("ARCTICDB_MAP_SIZE", "50GB")
+    print(f"  ArcticDB path: {SVI_PROJECT_DIR}")
     return adb.Arctic(rf"lmdb://{SVI_PROJECT_DIR}/.arcticdb/?map_size={_MAP_SIZE}")
 
 
-def load_snapshot(expiry_symbols=None, time_bin=None):
-    """Load a cross-sectional snapshot from the merged ArcticDB library."""
+def load_snapshot(expiry_symbols=None, time_bin=None, max_symbols=6):
+    """
+    Load a cross-sectional snapshot from the merged ArcticDB library.
+
+    Loads symbols one at a time to avoid memory issues. If expiry_symbols
+    is None, picks up to max_symbols nearest expiries.
+    """
     ac = _get_arctic_connection()
     lib = ac.get_library("merged")
 
+    all_symbols = lib.list_symbols()
+    print(f"  Available symbols: {all_symbols}")
+
     if expiry_symbols is None:
-        expiry_symbols = lib.list_symbols()
+        # Pick a subset to avoid OOM — nearest expiries are most useful
+        expiry_symbols = sorted(all_symbols)[:max_symbols]
+        print(f"  Using {len(expiry_symbols)} symbols: {expiry_symbols}")
 
     frames = []
     for sym in expiry_symbols:
-        df = lib.read(sym).data
-        if df is None or df.empty:
+        try:
+            df = lib.read(sym).data
+            if df is None or df.empty:
+                continue
+            # Filter to time_bin early to reduce memory
+            if time_bin is not None and "time_bin" in df.columns:
+                if not pd.api.types.is_datetime64_any_dtype(df["time_bin"]):
+                    df["time_bin"] = pd.to_datetime(df["time_bin"])
+                df = df[df["time_bin"] == pd.Timestamp(time_bin)]
+            frames.append(df)
+            print(f"    Loaded {sym}: {len(df)} rows")
+        except Exception as e:
+            print(f"    Failed to load {sym}: {e}")
             continue
-        frames.append(df)
 
     if not frames:
         raise ValueError("No data found in merged library")
@@ -311,13 +347,10 @@ def load_snapshot(expiry_symbols=None, time_bin=None):
     if "time_bin" in data.columns and not pd.api.types.is_datetime64_any_dtype(data["time_bin"]):
         data["time_bin"] = pd.to_datetime(data["time_bin"])
 
-    if time_bin is not None:
-        time_bin = pd.Timestamp(time_bin)
-        data = data[data["time_bin"] == time_bin]
-    else:
+    if time_bin is None:
         last_bin = data["time_bin"].max()
         data = data[data["time_bin"] == last_bin]
-        print(f"Using snapshot at time_bin={last_bin}")
+        print(f"  Using snapshot at time_bin={last_bin}")
 
     return data
 
