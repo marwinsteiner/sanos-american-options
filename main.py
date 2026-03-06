@@ -304,54 +304,96 @@ def _get_arctic_connection():
     return adb.Arctic(rf"lmdb://{SVI_PROJECT_DIR}/.arcticdb/?map_size={_MAP_SIZE}")
 
 
+def _discover_time_bin(lib, symbol):
+    """Read just the time_bin column from one symbol to find the last time_bin."""
+    try:
+        df = lib.read(symbol, columns=["time_bin"]).data
+    except Exception:
+        df = lib.read(symbol).data
+    if "time_bin" in df.columns:
+        if not pd.api.types.is_datetime64_any_dtype(df["time_bin"]):
+            df["time_bin"] = pd.to_datetime(df["time_bin"])
+        last_bin = df["time_bin"].max()
+        del df
+        return last_bin
+    del df
+    return None
+
+
 def load_snapshot(expiry_symbols=None, time_bin=None, max_symbols=6):
     """
     Load a cross-sectional snapshot from the merged ArcticDB library.
 
-    Loads symbols one at a time to avoid memory issues. If expiry_symbols
-    is None, picks up to max_symbols nearest expiries.
+    Loads one symbol at a time, filters to time_bin immediately to keep
+    memory usage low. Prefers monthly expiries (3rd Friday) over weeklies.
     """
     ac = _get_arctic_connection()
     lib = ac.get_library("merged")
 
     all_symbols = lib.list_symbols()
-    print(f"  Available symbols: {all_symbols}")
+    print(f"  Available symbols ({len(all_symbols)}): {sorted(all_symbols)[:10]}...")
 
     if expiry_symbols is None:
-        # Pick a subset to avoid OOM — nearest expiries are most useful
-        expiry_symbols = sorted(all_symbols)[:max_symbols]
-        print(f"  Using {len(expiry_symbols)} symbols: {expiry_symbols}")
+        # Prefer monthly expiries (typically 3rd Friday — days 15-21)
+        # These have the most strikes and liquidity
+        monthly = []
+        weekly = []
+        for sym in sorted(all_symbols):
+            try:
+                dt = pd.Timestamp(sym)
+                if dt.day >= 15 and dt.day <= 21:
+                    monthly.append(sym)
+                else:
+                    weekly.append(sym)
+            except Exception:
+                weekly.append(sym)
+        expiry_symbols = (monthly + weekly)[:max_symbols]
+        print(f"  Selected {len(expiry_symbols)} symbols: {expiry_symbols}")
+
+    # Discover time_bin from first symbol if not provided
+    if time_bin is None:
+        print("  Discovering last time_bin...")
+        discovered = _discover_time_bin(lib, expiry_symbols[0])
+        if discovered is not None:
+            time_bin = discovered
+            print(f"  Using time_bin={time_bin}")
+        else:
+            print("  WARNING: Could not discover time_bin, will load all data")
 
     frames = []
+    tb = pd.Timestamp(time_bin) if time_bin is not None else None
     for sym in expiry_symbols:
         try:
-            df = lib.read(sym).data
+            # Try ArcticDB query filter to avoid loading full symbol
+            if tb is not None:
+                try:
+                    from arcticdb import QueryBuilder
+                    q = QueryBuilder()
+                    q = q[q["time_bin"] == str(tb)]
+                    df = lib.read(sym, query_builder=q).data
+                except Exception:
+                    # Fallback: load full then filter in Python
+                    df = lib.read(sym).data
+                    if "time_bin" in df.columns:
+                        if not pd.api.types.is_datetime64_any_dtype(df["time_bin"]):
+                            df["time_bin"] = pd.to_datetime(df["time_bin"])
+                        df = df[df["time_bin"] == tb]
+            else:
+                df = lib.read(sym).data
+
             if df is None or df.empty:
+                print(f"    {sym}: no data at this time_bin")
                 continue
-            # Filter to time_bin early to reduce memory
-            if time_bin is not None and "time_bin" in df.columns:
-                if not pd.api.types.is_datetime64_any_dtype(df["time_bin"]):
-                    df["time_bin"] = pd.to_datetime(df["time_bin"])
-                df = df[df["time_bin"] == pd.Timestamp(time_bin)]
             frames.append(df)
-            print(f"    Loaded {sym}: {len(df)} rows")
+            print(f"    {sym}: {len(df)} rows")
         except Exception as e:
-            print(f"    Failed to load {sym}: {e}")
+            print(f"    {sym}: FAILED — {e}")
             continue
 
     if not frames:
-        raise ValueError("No data found in merged library")
+        raise ValueError("No data found in merged library for the selected time_bin")
 
     data = pd.concat(frames, ignore_index=True)
-
-    if "time_bin" in data.columns and not pd.api.types.is_datetime64_any_dtype(data["time_bin"]):
-        data["time_bin"] = pd.to_datetime(data["time_bin"])
-
-    if time_bin is None:
-        last_bin = data["time_bin"].max()
-        data = data[data["time_bin"] == last_bin]
-        print(f"  Using snapshot at time_bin={last_bin}")
-
     return data
 
 
