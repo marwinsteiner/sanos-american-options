@@ -128,9 +128,15 @@ def fit_cash_surface(df, spot_col="spot", strike_col="strike",
         if T <= 0 or spot <= 0:
             continue
 
-        strikes = edf[strike_col].values
-        bids = edf[bid_col].values
-        asks = edf[ask_col].values
+        # Aggregate per strike — multiple rows per strike are common in real data
+        agg = edf.groupby(strike_col).agg(
+            bid=(bid_col, "median"),
+            ask=(ask_col, "median"),
+        ).sort_index()
+
+        strikes = agg.index.values
+        bids = agg["bid"].values
+        asks = agg["ask"].values
 
         ed = normalize_for_sanos(
             strikes, bids, asks, spot, T,
